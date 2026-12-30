@@ -1,0 +1,117 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pydantic-ai-gmicloud"
+version = "0.1.0"
+description = "Standalone PydanticAI v2 provider, GMI Router model, and optional AgentBox sandbox toolset for GMI Cloud."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Ashish Soni" },
+]
+keywords = [
+    "pydantic-ai",
+    "gmi-cloud",
+    "gmicloud",
+    "llm",
+    "ai-agents",
+    "model-router",
+    "sandbox",
+    "agentbox",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pydantic-ai-slim[openai]>=2.79.0,<3",
+]
+
+[project.optional-dependencies]
+agentbox = [
+    "gmi-sandbox-sdk>=1.4.0,<2",
+]
+dev = [
+    "anyio>=4.7",
+    "build>=1.2",
+    "gmi-sandbox-sdk>=1.4.0,<2",
+    "mypy>=1.14",
+    "pyright>=1.1.390",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.9",
+]
+
+[project.urls]
+Homepage = "https://github.com/Ashish-Soni08/pydantic-ai-gmicloud"
+Repository = "https://github.com/Ashish-Soni08/pydantic-ai-gmicloud"
+Issues = "https://github.com/Ashish-Soni08/pydantic-ai-gmicloud/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pydantic_ai_gmicloud"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/examples",
+    "/scripts",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = [
+    "error::pydantic_ai.exceptions.UnsupportedSettingWarning",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests", "examples", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ASYNC", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108"]
+"examples/**" = ["S105", "S106"]
+"scripts/**" = ["S105", "S106"]
+
+[tool.ruff.format]
+quote-style = "single"
+indent-style = "space"
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+reportUnnecessaryTypeIgnoreComment = "warning"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+files = ["src/pydantic_ai_gmicloud"]
+
+[[tool.mypy.overrides]]
+module = ["sandbox_sdk", "sandbox_sdk.*"]
+ignore_missing_imports = true

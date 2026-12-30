@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-tests:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package with dev and agentbox dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,agentbox]"
+
+      - name: Lint and format check (ruff)
+        run: |
+          ruff check src tests examples scripts
+          ruff format --check src tests examples scripts
+
+      - name: Type check (pyright strict)
+        run: pyright
+
+      - name: Type check (mypy strict)
+        run: mypy
+
+      - name: Run offline test suite
+        run: pytest -v
+
+  core-without-agentbox:
+    name: Core install & wheel smoke test (without [agentbox])
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Install wheel in fresh venv without [agentbox] and verify imports & core tests
+        run: |
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --upgrade pip
+          /tmp/smoke-venv/bin/pip install dist/*.whl pytest pytest-asyncio anyio
+          /tmp/smoke-venv/bin/python -c "import pydantic_ai_gmicloud as m; assert hasattr(m, 'GMICloudProvider'); assert hasattr(m, 'GMICloudModel'); assert hasattr(m, 'GMIRouterModel'); assert hasattr(m, 'extract_routing_metadata')"
+          /tmp/smoke-venv/bin/pytest -v
