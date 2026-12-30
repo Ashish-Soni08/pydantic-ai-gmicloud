@@ -9,7 +9,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, NewType, NotRequired, Protocol, Self, TypeAlias, TypedDict, Unpack, cast
+from typing import Annotated, Any, Literal, NewType, NotRequired, Protocol, Self, TypeAlias, Unpack, cast
 from urllib.parse import unquote
 
 import anyio
@@ -29,6 +29,7 @@ from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt
+from typing_extensions import TypedDict
 
 from ._config import contains_control_chars, resolve_secret, validate_header_value, validate_http_base_url
 
