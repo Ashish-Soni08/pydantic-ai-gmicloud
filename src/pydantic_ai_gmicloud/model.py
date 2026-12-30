@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Any, cast
 
 from pydantic_ai.exceptions import UserError
@@ -13,6 +12,7 @@ from pydantic_ai.settings import ModelSettings
 
 from ._config import (
     ContextExceededBehavior,
+    as_str_mapping,
     validate_context_length_behavior,
     validate_gmi_ignore_eos,
     validate_gmi_top_k,
@@ -88,12 +88,10 @@ class GMICloudModel(OpenAIChatModel):
             existing_extra = raw_settings.get('extra_body')
             if existing_extra is None:
                 merged_extra: dict[str, Any] = dict(gmi_extra)
-            elif isinstance(existing_extra, Mapping):
-                merged_extra = {**dict(cast(Mapping[str, Any], existing_extra)), **gmi_extra}
+            elif (existing_map := as_str_mapping(existing_extra)) is not None:
+                merged_extra = {**dict(existing_map), **gmi_extra}
             else:
                 raise UserError('`extra_body` must be a mapping when combined with `gmi_*` model settings.')
             raw_settings['extra_body'] = merged_extra
 
-        # Cast back through ModelSettings TypedDict shape after stripping gmi_* keys
-        updated_settings: ModelSettings = raw_settings  # type: ignore[assignment]
-        return updated_settings, prepared_params
+        return cast(ModelSettings, raw_settings), prepared_params

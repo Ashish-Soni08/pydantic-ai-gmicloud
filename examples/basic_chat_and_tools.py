@@ -20,43 +20,42 @@ class CitySummary(BaseModel):
 
 
 async def main() -> None:
-    provider = GMICloudProvider()
+    async with GMICloudProvider() as provider:
+        # 1. Discover live case-sensitive model IDs from GET /v1/models
+        catalog = await provider.list_models()
+        print(f'Available GMI Cloud models: {len(catalog)}')
 
-    # 1. Discover live case-sensitive model IDs from GET /v1/models
-    catalog = await provider.list_models()
-    print(f'Available GMI Cloud models: {len(catalog)}')
+        model = GMICloudModel(
+            'deepseek-ai/DeepSeek-V3.2',
+            provider=provider,
+            settings=GMICloudModelSettings(
+                max_tokens=256,
+                gmi_top_k=40,
+                gmi_context_length_exceeded_behavior='error',
+            ),
+        )
 
-    model = GMICloudModel(
-        'deepseek-ai/DeepSeek-V3.2',
-        provider=provider,
-        settings=GMICloudModelSettings(
-            max_tokens=256,
-            gmi_top_k=40,
-            gmi_context_length_exceeded_behavior='error',
-        ),
-    )
+        # 2. Tool calling
+        tool_agent = Agent(model)
 
-    # 2. Tool calling
-    tool_agent = Agent(model)
+        @tool_agent.tool_plain
+        def convert_celsius_to_fahrenheit(celsius: float) -> float:
+            """Convert Celsius to Fahrenheit."""
+            return round(celsius * 9.0 / 5.0 + 32.0, 1)
 
-    @tool_agent.tool_plain
-    def convert_celsius_to_fahrenheit(celsius: float) -> float:
-        """Convert Celsius to Fahrenheit."""
-        return round(celsius * 9.0 / 5.0 + 32.0, 1)
+        tool_result = await tool_agent.run('Convert 25C to Fahrenheit using your tool.')
+        print('Tool result:', tool_result.output)
 
-    tool_result = await tool_agent.run('Convert 25C to Fahrenheit using your tool.')
-    print('Tool result:', tool_result.output)
+        # 3. Streaming
+        async with tool_agent.run_stream('Give a one-sentence summary of PydanticAI.') as stream:
+            async for chunk in stream.stream_text(delta=True):
+                print(chunk, end='', flush=True)
+            print()
 
-    # 3. Streaming
-    async with tool_agent.run_stream('Give a one-sentence summary of PydanticAI.') as stream:
-        async for chunk in stream.stream_text(delta=True):
-            print(chunk, end='', flush=True)
-        print()
-
-    # 4. Structured output
-    structured_agent = Agent(model, output_type=CitySummary)
-    structured_result = await structured_agent.run('Summarize Kyoto, Japan.')
-    print('Structured result:', structured_result.output)
+        # 4. Structured output
+        structured_agent = Agent(model, output_type=CitySummary)
+        structured_result = await structured_agent.run('Summarize Kyoto, Japan.')
+        print('Structured result:', structured_result.output)
 
 
 if __name__ == '__main__':

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import http.server
 import json
+import threading
+from collections.abc import AsyncIterator, Generator
+from contextlib import contextmanager
 from typing import Any
 
+import anyio
 import httpx2
 import pytest
 from pydantic import BaseModel
@@ -12,16 +18,19 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
+    ModelConnectionError,
     ModelEmptyResponseError,
     ModelFeatureUnsupportedError,
+    ModelHTTPError,
     ModelInvalidResponseError,
     ModelNotFoundError,
     ModelRateLimitError,
     ModelRequestRejectedError,
     ModelServerError,
+    UnsupportedSettingWarning,
     UserError,
 )
-from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 
@@ -31,6 +40,7 @@ from pydantic_ai_gmicloud import (
     GMIRoutingMetadata,
     extract_routing_metadata,
 )
+from pydantic_ai_gmicloud.exceptions import extract_error_message
 
 from .conftest import TEST_API_KEY, json_response, make_mock_client, sse_response
 
@@ -40,11 +50,103 @@ class ContractSummary(BaseModel):
     term_months: int
 
 
-def test_router_requires_api_key_and_valid_mode() -> None:
+@contextmanager
+def _local_keepalive_router_server() -> Generator[str]:
+    payload = json.dumps(
+        {
+            'model': 'deepseek-ai/DeepSeek-V3.2',
+            'message': {'role': 'assistant', 'content': 'Keepalive OK'},
+            'routing_metadata': {
+                'selected_model': 'deepseek-ai/DeepSeek-V3.2',
+                'selected_mode': 'balanced',
+                'recommendation_id': 'rec-keepalive',
+            },
+            'usage': {'prompt_tokens': 4, 'completion_tokens': 2, 'total_tokens': 6},
+            'finish_reason': 'stop',
+        }
+    ).encode('utf-8')
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get('Content-Length', '0'))
+            if length > 0:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Connection', 'keep-alive')
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        yield f'http://{host!s}:{port}'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_router_requires_api_key_and_valid_mode_and_base_url() -> None:
     with pytest.raises(UserError, match='GMI_API_KEY'):
         GMIRouterModel('cost')
     with pytest.raises(UserError, match='mode'):
         GMIRouterModel('turbo', api_key=TEST_API_KEY)  # type: ignore[arg-type]
+    with pytest.raises(UserError, match='base_url'):
+        GMIRouterModel('cost', api_key=TEST_API_KEY, base_url='https://user:pass@console.gmicloud.ai/api')
+    with pytest.raises(UserError, match='base_url'):
+        GMIRouterModel('cost', api_key=TEST_API_KEY, base_url='https://console.gmicloud.ai/api?x=1')
+
+
+def test_extract_error_message_strips_whitespace_only_messages() -> None:
+    msg, code, err_type = extract_error_message(
+        {'error': {'message': '   ', 'detail': 'Real detail', 'code': 'E1', 'type': 'bad_req'}},
+        default='fallback',
+    )
+    assert msg == 'Real detail'
+    assert code == 'E1'
+    assert err_type == 'bad_req'
+
+    msg2, _, _ = extract_error_message({'error': {'message': '\t\n '}}, default='fallback')
+    assert msg2 == 'fallback'
+
+
+def test_router_survives_multiple_asyncio_run_event_loops() -> None:
+    with _local_keepalive_router_server() as base_url:
+        agent = Agent(GMIRouterModel('balanced', api_key=TEST_API_KEY, base_url=base_url))
+        res1 = asyncio.run(agent.run('hi 1'))
+        res2 = asyncio.run(agent.run('hi 2'))
+        res3 = agent.run_sync('hi 3')
+
+    assert res1.output == 'Keepalive OK'
+    assert res2.output == 'Keepalive OK'
+    assert res3.output == 'Keepalive OK'
+
+
+@pytest.mark.asyncio
+async def test_router_concurrent_aenter_aexit_is_lock_safe() -> None:
+    model = GMIRouterModel('balanced', api_key=TEST_API_KEY)
+    await model.__aenter__()
+    # Trigger creation of owned HTTP client.
+    owned = model._get_http_client()  # pyright: ignore[reportPrivateUsage]
+    assert owned.is_closed is False
+
+    # Two concurrent exits when _entered_count == 1 must never underflow.
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(model.__aexit__, None, None, None)
+        tg.start_soon(model.__aexit__, None, None, None)
+
+    assert model._entered_count == 0  # pyright: ignore[reportPrivateUsage]
+    assert model._own_http_client is None  # pyright: ignore[reportPrivateUsage]
+    assert owned.is_closed is True
 
 
 @pytest.mark.asyncio
@@ -92,6 +194,7 @@ async def test_non_streaming_autoroute_parses_metadata_and_mode_override() -> No
     assert response.finish_reason == 'stop'
     assert response.usage.input_tokens == 15
     assert response.usage.output_tokens == 5
+    assert response.usage.unmeasured_requests == 0
 
     meta = extract_routing_metadata(result)
     assert meta == GMIRoutingMetadata(
@@ -106,7 +209,7 @@ async def test_non_streaming_autoroute_parses_metadata_and_mode_override() -> No
 
 
 @pytest.mark.asyncio
-async def test_streaming_autoroute_delivers_deltas_and_metadata() -> None:
+async def test_streaming_autoroute_delivers_deltas_and_preserves_selected_model_when_metadata_omits_it() -> None:
     delta1 = json.dumps(
         {
             'model': 'Qwen/Qwen3.8-27B',
@@ -120,9 +223,9 @@ async def test_streaming_autoroute_delivers_deltas_and_metadata() -> None:
             'usage': {'prompt_tokens': 10, 'completion_tokens': 4, 'total_tokens': 14},
         }
     )
+    # Flat routing_metadata event omitting selected_model must keep delta's selected_model.
     meta_chunk = json.dumps(
         {
-            'selected_model': 'Qwen/Qwen3.8-27B',
             'task_type': 'summarization',
             'selected_mode': 'balanced',
             'fallback_models': ['tencent/hy4-flash'],
@@ -164,6 +267,131 @@ async def test_streaming_autoroute_delivers_deltas_and_metadata() -> None:
 
 
 @pytest.mark.asyncio
+async def test_request_stream_does_not_hijack_caller_httpx_error_and_marks_prestream_errors() -> None:
+    chunks = [
+        b'data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+    req: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Hello')])]
+    params = ModelRequestParameters()
+
+    # 1. Caller exception raised inside `async with model.request_stream(...)` must NOT be hijacked.
+    async with make_mock_client(lambda _req: sse_response(chunks)) as http_client:
+        model = GMIRouterModel('balanced', api_key=TEST_API_KEY, http_client=http_client)
+        with pytest.raises(httpx2.ConnectError, match='unrelated caller webhook failed'):
+            async with model.request_stream(req, None, params):
+                raise httpx2.ConnectError('unrelated caller webhook failed')
+
+    # 2. Pre-stream connection failure before headers arrive must have in_stream=False.
+    def fail_connect(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('dns lookup failed')
+
+    async with make_mock_client(fail_connect) as http_client:
+        model = GMIRouterModel('balanced', api_key=TEST_API_KEY, http_client=http_client)
+        with pytest.raises(ModelConnectionError) as exc_info:
+            async with model.request_stream(req, None, params):
+                pass
+    assert exc_info.value.in_stream is False
+
+    # 3. Mid-stream transport failure while reading chunks must have in_stream=True.
+    class _FailingStream(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"content":"Part 1"}}]}\n\n'
+            raise httpx2.ReadError('socket reset mid-stream')
+
+    def failing_sse(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            status_code=200,
+            headers={'content-type': 'text/event-stream'},
+            stream=_FailingStream(),
+        )
+
+    async with make_mock_client(failing_sse) as http_client:
+        model = GMIRouterModel('balanced', api_key=TEST_API_KEY, http_client=http_client)
+        with pytest.raises(ModelConnectionError) as mid_exc:
+            async with model.request_stream(req, None, params) as stream:
+                async for _ in stream:
+                    pass
+    assert mid_exc.value.in_stream is True
+
+
+@pytest.mark.asyncio
+async def test_redirect_3xx_maps_to_model_http_error_in_request_and_stream() -> None:
+    def redirect_handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            status_code=302,
+            headers={'Location': 'https://evil.example.com/steal', 'X-Recommendation-ID': 'rec-302'},
+            content=b'Redirecting',
+        )
+
+    async with make_mock_client(redirect_handler) as http_client:
+        agent = Agent(GMIRouterModel('balanced', api_key=TEST_API_KEY, http_client=http_client))
+        with pytest.raises(ModelHTTPError) as req_exc:
+            await agent.run('Test 302')
+        assert req_exc.value.status_code == 302
+
+        with pytest.raises(ModelHTTPError) as stream_exc:
+            async with agent.run_stream('Test 302 stream') as stream:
+                async for _ in stream.stream_text(delta=True):
+                    pass
+        assert stream_exc.value.status_code == 302
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'unsupported_setting',
+    [
+        {'stop_sequences': ['END']},
+        {'extra_headers': {'X-Test': '1'}},
+        {'extra_body': {'foo': 'bar'}},
+        {'timeout': 5.0},
+        {'max_retries': 1},
+    ],
+)
+async def test_router_warns_on_unsupported_guarantee_settings(unsupported_setting: dict[str, Any]) -> None:
+    async with make_mock_client(
+        lambda _req: json_response(
+            {
+                'model': 'tencent/hy4-flash',
+                'message': {'role': 'assistant', 'content': 'ok'},
+                'routing_metadata': {'selected_model': 'tencent/hy4-flash'},
+            }
+        )
+    ) as http_client:
+        agent = Agent(GMIRouterModel('cost', api_key=TEST_API_KEY, http_client=http_client))
+        with pytest.raises(UnsupportedSettingWarning):
+            await agent.run('Hello', model_settings=unsupported_setting)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_unmeasured_requests_tracked_when_usage_omitted() -> None:
+    # Non-streaming without usage
+    async with make_mock_client(
+        lambda _req: json_response(
+            {
+                'model': 'tencent/hy4-flash',
+                'message': {'role': 'assistant', 'content': 'No usage here'},
+                'routing_metadata': {'selected_model': 'tencent/hy4-flash'},
+            }
+        )
+    ) as http_client:
+        agent = Agent(GMIRouterModel('cost', api_key=TEST_API_KEY, http_client=http_client))
+        res = await agent.run('Hi')
+        assert res.response.usage.unmeasured_requests == 1
+
+    # Streaming without usage
+    chunks = [
+        b'data: {"model":"tencent/hy4-flash","choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+    async with make_mock_client(lambda _req: sse_response(chunks)) as http_client:
+        agent = Agent(GMIRouterModel('cost', api_key=TEST_API_KEY, http_client=http_client))
+        async with agent.run_stream('Hi') as stream:
+            await stream.get_output()
+            assert stream.response.usage.unmeasured_requests == 1
+
+
+@pytest.mark.asyncio
 async def test_mid_stream_error_preserves_recommendation_id() -> None:
     chunks = [
         b'data: {"choices":[{"delta":{"content":"Partial..."},"finish_reason":null}]}\n\n',
@@ -196,6 +424,23 @@ async def test_missing_done_sentinel_raises_invalid_response() -> None:
         agent = Agent(GMIRouterModel('cost', api_key=TEST_API_KEY, http_client=http_client))
         with pytest.raises(ModelInvalidResponseError, match=r'\[DONE\]'):
             async with agent.run_stream('Tell a story') as stream:
+                async for _ in stream.stream_text(delta=True):
+                    pass
+
+
+@pytest.mark.asyncio
+async def test_empty_stream_raises_empty_response_error() -> None:
+    chunks = [
+        b'data: {"model":"tencent/hy4-flash","choices":[{"delta":{"content":""},"finish_reason":"stop"}]}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+
+    async with make_mock_client(
+        lambda _req: sse_response(chunks, headers={'X-Recommendation-ID': 'rec-empty-1'})
+    ) as http_client:
+        agent = Agent(GMIRouterModel('cost', api_key=TEST_API_KEY, http_client=http_client))
+        with pytest.raises(ModelEmptyResponseError, match='rec-empty-1'):
+            async with agent.run_stream('Say nothing') as stream:
                 async for _ in stream.stream_text(delta=True):
                     pass
 

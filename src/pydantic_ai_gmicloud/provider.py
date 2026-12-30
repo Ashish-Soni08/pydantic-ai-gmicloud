@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import Mapping
-from typing import Any, ClassVar, cast
+from typing import ClassVar
 
 import httpx2
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
@@ -21,6 +19,8 @@ from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
 from ._config import (
     DEFAULT_INFERENCE_BASE_URL,
+    as_object_list,
+    as_str_mapping,
     resolve_secret,
     validate_header_value,
     validate_http_base_url,
@@ -29,7 +29,10 @@ from .exceptions import map_http_status_error
 
 
 def _create_default_http_client() -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(timeout=httpx2.Timeout(600.0, connect=5.0))
+    return httpx2.AsyncClient(
+        timeout=httpx2.Timeout(600.0, connect=5.0),
+        follow_redirects=False,
+    )
 
 
 class GMIModelInfo(BaseModel):
@@ -44,31 +47,30 @@ class GMIModelInfo(BaseModel):
 
 def _parse_model_list_payload(payload: object) -> list[GMIModelInfo]:
     """Decode a ``GET /v1/models`` JSON payload defensively into ``list[GMIModelInfo]``."""
-    if not isinstance(payload, Mapping):
+    payload_map = as_str_mapping(payload)
+    if payload_map is None:
         raise ModelInvalidResponseError(
             'gmicloud/models',
             'Expected a JSON object from GMI Cloud `/v1/models` endpoint.',
             body=payload,
         )
-    payload_map = cast(Mapping[str, Any], payload)
-    raw_data = payload_map.get('data')
-    if not isinstance(raw_data, list):
+    items = as_object_list(payload_map.get('data'))
+    if items is None:
         raise ModelInvalidResponseError(
             'gmicloud/models',
             'Expected a `data` list in GMI Cloud `/v1/models` response.',
             body=payload_map,
         )
 
-    items = cast(list[object], raw_data)
     models: list[GMIModelInfo] = []
     for item in items:
-        if not isinstance(item, Mapping):
+        item_map = as_str_mapping(item)
+        if item_map is None:
             raise ModelInvalidResponseError(
                 'gmicloud/models',
                 'Expected each model entry in `/v1/models` to be an object.',
                 body=item,
             )
-        item_map = cast(Mapping[str, Any], item)
         raw_id = item_map.get('id')
         if not isinstance(raw_id, str) or not raw_id.strip():
             raise ModelInvalidResponseError(
@@ -127,14 +129,11 @@ class GMICloudProvider(Provider[AsyncOpenAI]):
         )
 
         default_headers: dict[str, str] | None = None
-        if organization_id is not None:
-            validated_org = validate_header_value(organization_id, field_name='organization_id')
+        org_field = 'organization_id' if organization_id is not None else 'GMI_ORGANIZATION_ID'
+        resolved_org = resolve_secret(organization_id, env_var='GMI_ORGANIZATION_ID')
+        if resolved_org is not None:
+            validated_org = validate_header_value(resolved_org, field_name=org_field)
             default_headers = {'X-Organization-ID': validated_org}
-        else:
-            env_org = os.getenv('GMI_ORGANIZATION_ID')
-            if env_org:
-                validated_org = validate_header_value(env_org, field_name='GMI_ORGANIZATION_ID')
-                default_headers = {'X-Organization-ID': validated_org}
 
         if http_client is None:
             managed_client = _create_default_http_client()
@@ -142,6 +141,11 @@ class GMICloudProvider(Provider[AsyncOpenAI]):
             self._http_client_factory = _create_default_http_client
             effective_http_client = managed_client
         else:
+            if default_headers is not None and http_client.follow_redirects:
+                raise UserError(
+                    '`http_client` with `follow_redirects=True` cannot be used with `organization_id` '
+                    'because `X-Organization-ID` would be forwarded across cross-origin redirects.'
+                )
             effective_http_client = http_client
 
         self._client = AsyncOpenAI(
@@ -151,7 +155,7 @@ class GMICloudProvider(Provider[AsyncOpenAI]):
             default_headers=default_headers,
         )
 
-    def _set_http_client(self, http_client: Any) -> None:
+    def _set_http_client(self, http_client: httpx2.AsyncClient) -> None:  # type: ignore[override]
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage]
 
     @property
@@ -173,6 +177,7 @@ class GMICloudProvider(Provider[AsyncOpenAI]):
 
     async def list_models(self) -> list[GMIModelInfo]:
         """Fetch and validate the live model catalog from ``GET /v1/models``."""
+        self._refresh_http_client()
         try:
             payload: object = await self._client.get('/models', cast_to=object)
         except APIStatusError as exc:

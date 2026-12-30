@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, TypeAlias, cast
+from typing import Any, Literal, TypeAlias
 
-from .exceptions import extract_error_message
+from ._config import as_object_list, as_str_mapping, extract_error_message
 from .router_types import GMIRoutingMetadata, parse_routing_metadata
+
+_LINE_BREAK_RE = re.compile(r'\r\n|\n|\r')
 
 
 @dataclass(frozen=True)
@@ -90,10 +93,7 @@ class RouterSSEParser:
         tail = self._decoder.decode(b'', final=True)
         if tail:
             events.extend(self._consume_text(tail))
-        if self._pending_cr:
-            self._pending_cr = False
-            events.extend(self._process_line(self._line_buffer))
-            self._line_buffer = ''
+        self._pending_cr = False
         if self._line_buffer:
             events.extend(self._process_line(self._line_buffer))
             self._line_buffer = ''
@@ -107,27 +107,24 @@ class RouterSSEParser:
             self._started = True
             if text.startswith('\ufeff'):
                 text = text[1:]
+                if not text:
+                    return []
 
+        if self._pending_cr:
+            self._pending_cr = False
+            if text.startswith('\n'):
+                text = text[1:]
+                if not text:
+                    return []
+
+        if text.endswith('\r'):
+            self._pending_cr = True
+
+        parts = _LINE_BREAK_RE.split(self._line_buffer + text)
+        self._line_buffer = parts.pop()
         events: list[RouterSSEEvent] = []
-        idx = 0
-        length = len(text)
-        while idx < length:
-            ch = text[idx]
-            if self._pending_cr:
-                self._pending_cr = False
-                if ch == '\n':
-                    idx += 1
-                    continue
-            if ch == '\n':
-                events.extend(self._process_line(self._line_buffer))
-                self._line_buffer = ''
-            elif ch == '\r':
-                events.extend(self._process_line(self._line_buffer))
-                self._line_buffer = ''
-                self._pending_cr = True
-            else:
-                self._line_buffer += ch
-            idx += 1
+        for line in parts:
+            events.extend(self._process_line(line))
         return events
 
     def _process_line(self, line: str) -> list[RouterSSEEvent]:
@@ -182,7 +179,8 @@ class RouterSSEParser:
             message, _, _ = extract_error_message(parsed, default='GMI Router emitted a mid-stream error.')
             return [StreamErrorEvent(message=message, body=parsed)]
 
-        if not isinstance(parsed, Mapping):
+        parsed_map = as_str_mapping(parsed)
+        if parsed_map is None:
             return [
                 StreamErrorEvent(
                     message='Expected a JSON object in GMI Router SSE data payload.',
@@ -190,54 +188,35 @@ class RouterSSEParser:
                 )
             ]
 
-        parsed_map = cast(Mapping[str, Any], parsed)
-
         if 'error' in parsed_map and parsed_map['error'] is not None:
             message, _, _ = extract_error_message(parsed_map, default='GMI Router emitted a mid-stream error.')
             return [StreamErrorEvent(message=message, body=parsed_map)]
 
         events: list[RouterSSEEvent] = []
+        raw_model = parsed_map.get('model')
+        model_str = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
 
-        # Shape 1: event: routing_metadata with flat OR nested metadata payload
-        if event_name == 'routing_metadata':
-            nested = parsed_map.get('routing_metadata')
-            meta_dict = cast(Mapping[str, Any], nested) if isinstance(nested, Mapping) else parsed_map
+        # Unified Shape 1 (event: routing_metadata) & Shape 2 (nested routing_metadata key)
+        nested_meta = as_str_mapping(parsed_map.get('routing_metadata'))
+        if event_name == 'routing_metadata' or nested_meta is not None:
+            meta_dict = nested_meta if nested_meta is not None else parsed_map
             metadata = parse_routing_metadata(
                 meta_dict,
                 header_recommendation_id=self._header_recommendation_id,
+                fallback_model=model_str,
             )
             events.append(RoutingMetadataEvent(metadata=metadata))
-            return events
+            if event_name == 'routing_metadata':
+                return events
 
-        # Shape 2: nested routing_metadata key inside a data payload (with or without choices)
-        nested_meta = parsed_map.get('routing_metadata')
-        if isinstance(nested_meta, Mapping):
-            raw_model = parsed_map.get('model')
-            metadata = parse_routing_metadata(
-                cast(Mapping[str, Any], nested_meta),
-                header_recommendation_id=self._header_recommendation_id,
-                fallback_model=raw_model if isinstance(raw_model, str) else None,
-            )
-            events.append(RoutingMetadataEvent(metadata=metadata))
-
-        raw_model = parsed_map.get('model')
-        model_str = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
-        raw_usage = parsed_map.get('usage')
-        usage_map = cast(Mapping[str, Any], raw_usage) if isinstance(raw_usage, Mapping) else None
-
-        raw_choices = parsed_map.get('choices')
-        if isinstance(raw_choices, list) and raw_choices:
-            choices_list = cast(list[object], raw_choices)
-            first_choice = choices_list[0]
-            if isinstance(first_choice, Mapping):
-                choice_map = cast(Mapping[str, Any], first_choice)
-                delta = choice_map.get('delta')
-                content = ''
-                if isinstance(delta, Mapping):
-                    delta_map = cast(Mapping[str, Any], delta)
-                    raw_content = delta_map.get('content')
-                    if isinstance(raw_content, str):
-                        content = raw_content
+        usage_map = as_str_mapping(parsed_map.get('usage'))
+        choices_list = as_object_list(parsed_map.get('choices'))
+        if choices_list:
+            choice_map = as_str_mapping(choices_list[0])
+            if choice_map is not None:
+                delta_map = as_str_mapping(choice_map.get('delta'))
+                raw_content = delta_map.get('content') if delta_map is not None else None
+                content = raw_content if isinstance(raw_content, str) else ''
                 raw_finish = choice_map.get('finish_reason')
                 finish_reason = raw_finish if isinstance(raw_finish, str) else None
                 if content or finish_reason is not None or usage_map is not None:

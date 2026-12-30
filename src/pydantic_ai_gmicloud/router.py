@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import functools
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any, ClassVar, Self, cast
+from typing import Any, ClassVar, NoReturn, Self
 
 import anyio
 import httpx2
 from pydantic import SecretStr
-from pydantic_ai._run_context import RunContext
+from pydantic_ai import RunContext
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelEmptyResponseError,
@@ -40,6 +43,7 @@ from pydantic_ai.usage import RequestUsage
 from ._config import (
     DEFAULT_ROUTER_BASE_URL,
     GMIRouterMode,
+    as_str_mapping,
     resolve_secret,
     validate_header_value,
     validate_http_base_url,
@@ -112,30 +116,21 @@ def _build_wire_messages(
     for message in messages:
         if isinstance(message, ModelRequest):
             for req_part in message.parts:
-                if isinstance(req_part, SystemPromptPart):
-                    if req_part.content:
-                        wire.append({'role': 'system', 'content': req_part.content})
-                elif isinstance(req_part, UserPromptPart):
-                    text = _extract_user_content(req_part.content, model_name=model_name)
-                    wire.append({'role': 'user', 'content': text})
-                elif isinstance(req_part, RetryFeedbackPart):
-                    wire.append({'role': 'user', 'content': req_part.model_response()})
-                elif getattr(req_part, 'part_kind', None) == 'retry-prompt':
-                    model_resp_fn = getattr(req_part, 'model_response', None)
-                    if callable(model_resp_fn):
-                        wire.append({'role': 'user', 'content': str(model_resp_fn())})
-                    else:
+                match req_part:
+                    case SystemPromptPart(content=content):
+                        if content:
+                            wire.append({'role': 'system', 'content': content})
+                    case UserPromptPart(content=content):
+                        text = _extract_user_content(content, model_name=model_name)
+                        wire.append({'role': 'user', 'content': text})
+                    case RetryFeedbackPart():
+                        wire.append({'role': 'user', 'content': req_part.model_response()})
+                    case _:
                         raise ModelFeatureUnsupportedError(
                             model_name,
                             'message_part',
                             f'GMI Router (/autoroute) does not support request part type {type(req_part).__name__!r}.',
                         )
-                else:
-                    raise ModelFeatureUnsupportedError(
-                        model_name,
-                        'message_part',
-                        f'GMI Router (/autoroute) does not support request part type {type(req_part).__name__!r}.',
-                    )
         else:
             text_parts: list[str] = []
             for resp_part in message.parts:
@@ -162,7 +157,7 @@ def _decode_error_body(response: httpx2.Response) -> object:
     try:
         parsed: object = response.json()
         return parsed
-    except Exception:
+    except (ValueError, UnicodeDecodeError):
         return response.text
 
 
@@ -175,6 +170,7 @@ class GMIRouterStreamedResponse(StreamedResponse):
     _provider_url: str
     _header_recommendation_id: str | None
     _timestamp: datetime = field(default_factory=_now_utc)
+    _usage_received: bool | None = field(default=False, init=False)
     _selected_model: str | None = field(default=None, init=False)
     _routing_metadata: GMIRoutingMetadata | None = field(default=None, init=False)
 
@@ -191,17 +187,22 @@ class GMIRouterStreamedResponse(StreamedResponse):
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         parser = RouterSSEParser(header_recommendation_id=self._header_recommendation_id)
         try:
+            done = False
             async for chunk in self._response.aiter_bytes():
                 for sse_event in parser.feed(chunk):
                     for model_event in self._handle_sse_event(sse_event):
                         yield model_event
                     if isinstance(sse_event, DoneEvent):
-                        return
-            for sse_event in parser.finish():
-                for model_event in self._handle_sse_event(sse_event):
-                    yield model_event
-                if isinstance(sse_event, DoneEvent):
-                    return
+                        done = True
+                        break
+                if done:
+                    break
+            if not done:
+                for sse_event in parser.finish():
+                    for model_event in self._handle_sse_event(sse_event):
+                        yield model_event
+                    if isinstance(sse_event, DoneEvent):
+                        break
         except ModelAPIError:
             raise
         except httpx2.HTTPError as exc:
@@ -218,12 +219,17 @@ class GMIRouterStreamedResponse(StreamedResponse):
                 f'Invalid UTF-8 byte sequence in GMI Router SSE stream: {exc}',
             ) from exc
 
+        suffix = f' (recommendation_id={self.provider_response_id})' if self.provider_response_id else ''
         if not parser.saw_done and not self.cancelled:
             self.state = 'incomplete'
-            suffix = f' (recommendation_id={self.provider_response_id})' if self.provider_response_id else ''
             raise ModelInvalidResponseError(
                 self.model_name,
                 f'GMI Router SSE stream closed unexpectedly before [DONE]{suffix}.',
+            )
+        if parser.saw_done and not self.cancelled and not self._parts_manager.get_parts():
+            raise ModelEmptyResponseError(
+                self.model_name,
+                f'GMI Router returned an empty assistant message{suffix}.',
             )
 
     def _handle_sse_event(
@@ -250,9 +256,11 @@ class GMIRouterStreamedResponse(StreamedResponse):
 
         if isinstance(sse_event, RoutingMetadataEvent):
             meta = sse_event.metadata
-            self._routing_metadata = meta
             if meta.selected_model:
                 self._selected_model = meta.selected_model
+            elif self._selected_model is not None:
+                meta = meta.model_copy(update={'selected_model': self._selected_model})
+            self._routing_metadata = meta
             if meta.recommendation_id:
                 self.provider_response_id = meta.recommendation_id
             self.provider_details = {'gmi_router': meta.model_dump()}
@@ -303,6 +311,14 @@ class GMIRouterModel(Model):
     DEFAULT_BASE_URL: ClassVar[str] = DEFAULT_ROUTER_BASE_URL
     unsupported_settings = frozenset(
         {
+            # PydanticAI GUARANTEE_SETTINGS (emits UnsupportedSettingWarning when passed)
+            'timeout',
+            'max_retries',
+            'stop_sequences',
+            'parallel_tool_calls',
+            'extra_headers',
+            'extra_body',
+            # Sampling & provider parameters ignored by /autoroute
             'temperature',
             'max_tokens',
             'top_p',
@@ -350,21 +366,50 @@ class GMIRouterModel(Model):
 
         self._external_http_client = http_client
         self._own_http_client: httpx2.AsyncClient | None = None
+        self._own_client_loop: asyncio.AbstractEventLoop | None = None
         self._entered_count = 0
 
         super().__init__(settings=settings, profile=profile)
 
+    @functools.cached_property
+    def _enter_lock(self) -> anyio.Lock:
+        return anyio.Lock()
+
+    def _create_http_client(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(
+            timeout=httpx2.Timeout(self._read_timeout, connect=self._connect_timeout),
+            follow_redirects=False,
+        )
+
+    def _moved_to_another_event_loop(self) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        previous_loop, self._own_client_loop = self._own_client_loop, loop
+        return previous_loop is not None and previous_loop is not loop and not previous_loop.is_running()
+
+    def _refresh_http_client(self) -> None:
+        if self._external_http_client is not None or self._entered_count > 0:
+            return
+        if self._own_http_client is None:
+            return
+        if self._moved_to_another_event_loop() or self._own_http_client.is_closed:
+            self._own_http_client = self._create_http_client()
+
     def _get_http_client(self) -> httpx2.AsyncClient:
         if self._external_http_client is not None:
             return self._external_http_client
-        if self._own_http_client is None or self._own_http_client.is_closed:
-            self._own_http_client = httpx2.AsyncClient(
-                timeout=httpx2.Timeout(self._read_timeout, connect=self._connect_timeout),
-            )
+        self._refresh_http_client()
+        if self._own_http_client is None:
+            self._own_http_client = self._create_http_client()
+            self._moved_to_another_event_loop()
         return self._own_http_client
 
     async def __aenter__(self) -> Self:
-        self._entered_count += 1
+        async with self._enter_lock:
+            self._refresh_http_client()
+            self._entered_count += 1
         return self
 
     async def __aexit__(
@@ -373,13 +418,15 @@ class GMIRouterModel(Model):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        if self._entered_count == 0:
-            return None
         with anyio.CancelScope(shield=True):
-            self._entered_count -= 1
-            if self._entered_count == 0 and self._own_http_client is not None:
-                await self._own_http_client.aclose()
-                self._own_http_client = None
+            async with self._enter_lock:
+                if self._entered_count == 0:
+                    return None
+                self._entered_count -= 1
+                if self._entered_count == 0 and self._own_http_client is not None:
+                    client, self._own_http_client = self._own_http_client, None
+                    self._own_client_loop = None
+                    await client.aclose()
         return None
 
     @property
@@ -408,20 +455,18 @@ class GMIRouterModel(Model):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
-        tool_error_msg = (
-            'GMI Router (/autoroute) does not support tool calling because unknown request '
-            'fields are ignored by the endpoint. Use `GMICloudModel` for tool-calling agents.'
-        )
         if (
             model_request_parameters.function_tools
             or model_request_parameters.native_tools
             or (model_request_parameters.output_mode == 'tool' and model_request_parameters.output_tools)
         ):
-            raise ModelFeatureUnsupportedError(self.model_name, 'tools', tool_error_msg)
-        prepared_settings, prepared_params = super().prepare_request(model_settings, model_request_parameters)
-        if prepared_params.function_tools or prepared_params.output_tools or prepared_params.native_tools:
-            raise ModelFeatureUnsupportedError(self.model_name, 'tools', tool_error_msg)
-        return prepared_settings, prepared_params
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                'tools',
+                'GMI Router (/autoroute) does not support tool calling because unknown request '
+                'fields are ignored by the endpoint. Use `GMICloudModel` for tool-calling agents.',
+            )
+        return super().prepare_request(model_settings, model_request_parameters)
 
     def _prepare_autoroute_payload(
         self,
@@ -457,6 +502,21 @@ class GMIRouterModel(Model):
             'Accept': accept,
         }
 
+    @staticmethod
+    def _raise_for_http_error(
+        response: httpx2.Response,
+        *,
+        model_name: str,
+        recommendation_id: str | None,
+    ) -> NoReturn:
+        raise map_http_status_error(
+            response.status_code,
+            model_name=model_name,
+            body=_decode_error_body(response),
+            headers=dict(response.headers.items()),
+            recommendation_id=recommendation_id,
+        )
+
     async def request(
         self,
         messages: list[ModelMessage],
@@ -478,56 +538,53 @@ class GMIRouterModel(Model):
                 url,
                 headers=self._build_headers(accept='application/json'),
                 json=payload,
+                follow_redirects=False,
             )
         except httpx2.HTTPError as exc:
             raise map_transport_error(exc, model_name=request_model_name) from exc
 
         header_rec_id = response.headers.get('x-recommendation-id')
-        if response.status_code >= 400:
-            raise map_http_status_error(
-                response.status_code,
+        if not (200 <= response.status_code < 300):
+            self._raise_for_http_error(
+                response,
                 model_name=request_model_name,
-                body=_decode_error_body(response),
-                headers=dict(response.headers.items()),
                 recommendation_id=header_rec_id,
             )
 
         try:
             raw_json: object = response.json()
-        except Exception as exc:
+        except (ValueError, UnicodeDecodeError) as exc:
             raise ModelInvalidResponseError(
                 request_model_name,
                 f'GMI Router returned invalid JSON: {exc}',
                 body=response.text,
             ) from exc
 
-        if not isinstance(raw_json, Mapping):
+        body_map = as_str_mapping(raw_json)
+        if body_map is None:
             raise ModelInvalidResponseError(
                 request_model_name,
                 'Expected a JSON object from GMI Router `/autoroute`.',
                 body=raw_json,
             )
 
-        body_map = cast(Mapping[str, Any], raw_json)
         raw_model = body_map.get('model')
         fallback_model = raw_model if isinstance(raw_model, str) else None
-        raw_meta = body_map.get('routing_metadata')
         metadata = parse_routing_metadata(
-            cast(Mapping[str, Any], raw_meta) if isinstance(raw_meta, Mapping) else None,
+            as_str_mapping(body_map.get('routing_metadata')),
             header_recommendation_id=header_rec_id,
             fallback_model=fallback_model,
         )
         effective_model_name = metadata.selected_model or request_model_name
 
-        raw_message = body_map.get('message')
-        if not isinstance(raw_message, Mapping):
+        message_map = as_str_mapping(body_map.get('message'))
+        if message_map is None:
             raise ModelInvalidResponseError(
                 effective_model_name,
                 'GMI Router response is missing a `message` object.',
                 body=body_map,
             )
 
-        message_map = cast(Mapping[str, Any], raw_message)
         raw_content = message_map.get('content')
         if not isinstance(raw_content, str) or not raw_content:
             raise ModelEmptyResponseError(
@@ -536,8 +593,9 @@ class GMIRouterModel(Model):
                 body=body_map,
             )
 
-        raw_usage = body_map.get('usage')
-        usage, _ = _parse_usage(cast(Mapping[str, Any], raw_usage) if isinstance(raw_usage, Mapping) else None)
+        usage, reported = _parse_usage(as_str_mapping(body_map.get('usage')))
+        if not reported:
+            usage = RequestUsage(unmeasured_requests=1)
         raw_finish = body_map.get('finish_reason')
         finish_reason = _map_finish_reason(raw_finish if isinstance(raw_finish, str) else None)
 
@@ -571,32 +629,34 @@ class GMIRouterModel(Model):
         client = self._get_http_client()
         request_model_name = f'gmi-router/{effective_mode}'
 
-        try:
-            async with client.stream(
-                'POST',
-                url,
-                headers=self._build_headers(accept='text/event-stream'),
-                json=payload,
-            ) as response:
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                response = await stack.enter_async_context(
+                    client.stream(
+                        'POST',
+                        url,
+                        headers=self._build_headers(accept='text/event-stream'),
+                        json=payload,
+                        follow_redirects=False,
+                    )
+                )
                 header_rec_id = response.headers.get('x-recommendation-id')
-                if response.status_code >= 400:
+                if not (200 <= response.status_code < 300):
                     await response.aread()
-                    raise map_http_status_error(
-                        response.status_code,
+                    self._raise_for_http_error(
+                        response,
                         model_name=request_model_name,
-                        body=_decode_error_body(response),
-                        headers=dict(response.headers.items()),
                         recommendation_id=header_rec_id,
                     )
+            except ModelAPIError:
+                raise
+            except httpx2.HTTPError as exc:
+                raise map_transport_error(exc, model_name=request_model_name, in_stream=False) from exc
 
-                yield GMIRouterStreamedResponse(
-                    model_request_parameters=prepared_params,
-                    _response=response,
-                    _default_model_name=request_model_name,
-                    _provider_url=self._base_url,
-                    _header_recommendation_id=header_rec_id,
-                )
-        except ModelAPIError:
-            raise
-        except httpx2.HTTPError as exc:
-            raise map_transport_error(exc, model_name=request_model_name, in_stream=True) from exc
+            yield GMIRouterStreamedResponse(
+                model_request_parameters=prepared_params,
+                _response=response,
+                _default_model_name=request_model_name,
+                _provider_url=self._base_url,
+                _header_recommendation_id=header_rec_id,
+            )

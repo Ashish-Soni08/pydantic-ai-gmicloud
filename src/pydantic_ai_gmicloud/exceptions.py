@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, cast
 
 import httpx2
 from pydantic_ai.exceptions import (
@@ -18,6 +17,27 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
 )
 
+from ._config import extract_error_message
+
+__all__ = [
+    'extract_error_message',
+    'map_http_status_error',
+    'map_transport_error',
+    'parse_retry_after',
+]
+
+_STATUS_ERROR_CLASSES: dict[int, type[ModelAPIError]] = {
+    400: ModelRequestRejectedError,
+    401: ModelAuthenticationError,
+    403: ModelAuthenticationError,
+    404: ModelNotFoundError,
+    409: ModelRequestRejectedError,
+    413: ModelRequestRejectedError,
+    415: ModelRequestRejectedError,
+    422: ModelRequestRejectedError,
+    429: ModelRateLimitError,
+}
+
 
 def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
     """Parse a numeric ``Retry-After`` header value in seconds, if present."""
@@ -31,38 +51,6 @@ def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
                 return None
             return parsed if parsed >= 0 else None
     return None
-
-
-def extract_error_message(body: object | None, *, default: str) -> tuple[str, str | None, str | None]:
-    """Extract ``(message, provider_error_code, provider_error_type)`` from an API error body."""
-    if isinstance(body, Mapping):
-        body_map = cast(Mapping[str, Any], body)
-        raw_error = body_map.get('error')
-        if isinstance(raw_error, Mapping):
-            err_map = cast(Mapping[str, Any], raw_error)
-            msg = err_map.get('message') or err_map.get('detail') or default
-            code = err_map.get('code')
-            err_type = err_map.get('type')
-            return (
-                str(msg),
-                str(code) if code is not None else None,
-                str(err_type) if err_type is not None else None,
-            )
-        if isinstance(raw_error, str) and raw_error.strip():
-            return raw_error.strip(), None, None
-        for key in ('message', 'detail'):
-            val = body_map.get(key)
-            if isinstance(val, str) and val.strip():
-                code = body_map.get('code')
-                err_type = body_map.get('type')
-                return (
-                    val.strip(),
-                    str(code) if code is not None else None,
-                    str(err_type) if err_type is not None else None,
-                )
-    elif isinstance(body, str) and body.strip():
-        return body.strip()[:500], None, None
-    return default, None, None
 
 
 def map_http_status_error(
@@ -81,8 +69,12 @@ def map_http_status_error(
         message = f'{message} (recommendation_id={recommendation_id})'
     retry_after = parse_retry_after(headers)
 
-    if status_code in (401, 403):
-        return ModelAuthenticationError(
+    error_cls = _STATUS_ERROR_CLASSES.get(status_code)
+    if error_cls is None and status_code >= 500:
+        error_cls = ModelServerError
+
+    if error_cls is not None:
+        return error_cls(
             model_name,
             message,
             body=body,
@@ -91,46 +83,7 @@ def map_http_status_error(
             retry_after=retry_after,
             in_stream=in_stream,
         )
-    if status_code == 404:
-        return ModelNotFoundError(
-            model_name,
-            message,
-            body=body,
-            provider_error_code=code,
-            provider_error_type=err_type,
-            retry_after=retry_after,
-            in_stream=in_stream,
-        )
-    if status_code == 429:
-        return ModelRateLimitError(
-            model_name,
-            message,
-            body=body,
-            provider_error_code=code,
-            provider_error_type=err_type,
-            retry_after=retry_after,
-            in_stream=in_stream,
-        )
-    if status_code in (400, 409, 413, 415, 422):
-        return ModelRequestRejectedError(
-            model_name,
-            message,
-            body=body,
-            provider_error_code=code,
-            provider_error_type=err_type,
-            retry_after=retry_after,
-            in_stream=in_stream,
-        )
-    if status_code >= 500:
-        return ModelServerError(
-            model_name,
-            message,
-            body=body,
-            provider_error_code=code,
-            provider_error_type=err_type,
-            retry_after=retry_after,
-            in_stream=in_stream,
-        )
+
     return ModelHTTPError(
         status_code,
         model_name,

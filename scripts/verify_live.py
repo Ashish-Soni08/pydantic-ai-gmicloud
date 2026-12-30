@@ -15,7 +15,7 @@ Safety controls:
       capped under $0.25 total).
     - Optional AgentBox check runs with ``egress=EgressPolicy()``, ``timeout=120``,
       signal handlers for ``SIGINT``/``SIGTERM``, guaranteed teardown, and a post-run
-      sandbox list assertion verifying zero leaked test sandboxes remain active.
+      direct sandbox check verifying zero leaked test sandboxes remain active.
     - Prints only non-secret pass/fail JSON summaries.
 """
 
@@ -32,7 +32,7 @@ import time
 from typing import Any
 
 from pydantic import BaseModel
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 
 from pydantic_ai_gmicloud import (
     GMICloudModel,
@@ -175,7 +175,6 @@ async def _run_router_checks() -> dict[str, Any]:
 
 
 async def _run_agentbox_check() -> dict[str, Any]:
-    from pydantic_ai._run_context import RunContext
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.usage import RunUsage
 
@@ -202,7 +201,7 @@ async def _run_agentbox_check() -> dict[str, Any]:
 
     async with toolset:
         created_sandbox_id = toolset.sandbox_id
-        probe_path = '/workspace/verify_live.txt'
+        probe_path = '/tmp/verify_live.txt'  # noqa: S108
         write_res = await toolset.call_tool(
             'sandbox_write_file',
             {'path': probe_path, 'content': 'gmi-live-ok'},
@@ -222,17 +221,21 @@ async def _run_agentbox_check() -> dict[str, Any]:
             tools['sandbox_run_command'],
         )
 
-    # Leak check: verify the created sandbox is no longer active/running.
+    # Direct leak check: verify the created sandbox is gone or no longer active.
     leaked = False
-    async with sdk.AsyncSandboxClient(api_key=api_key) as client:
-        page = await client.sandboxes.list(page=1, page_size=50, state='running')
-        for item in page.items:
-            if item.sandbox_id == created_sandbox_id:
-                leaked = True
-                break
+    if created_sandbox_id:
+        async with sdk.AsyncSandboxClient(api_key=api_key) as client:
+            try:
+                sandbox = await client.sandboxes.get(created_sandbox_id)
+            except sdk.NotFoundError:
+                leaked = False
+            else:
+                raw_state = getattr(sandbox, 'state', None)
+                state_str = str(getattr(raw_state, 'value', raw_state) or '').lower()
+                leaked = state_str not in ('deleted', 'deleting', 'terminated', 'stopped', 'canceled', 'cancelled')
 
     if leaked:
-        raise RuntimeError(f'Sandbox leak detected: {created_sandbox_id} is still running after exit!')
+        raise RuntimeError(f'Sandbox leak detected: {created_sandbox_id} is still active after exit!')
 
     return {
         'status': 'pass',
@@ -254,6 +257,18 @@ async def _async_main(args: argparse.Namespace) -> int:
     report['overall'] = 'pass'
     print(json.dumps(report, indent=2))
     return 0
+
+
+async def _run_with_signals(args: argparse.Namespace) -> int:
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(_async_main(args))
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, task.cancel)
+    try:
+        return await task
+    except asyncio.CancelledError:
+        return 130
 
 
 def main() -> int:
@@ -289,18 +304,8 @@ def main() -> int:
         print('Error: GMI_API_KEY environment variable must be set.', file=sys.stderr)
         return 2
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    task = loop.create_task(_async_main(args))
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, task.cancel)
-
-    try:
-        return loop.run_until_complete(task)
-    finally:
-        loop.close()
+    with asyncio.Runner() as runner:
+        return runner.run(_run_with_signals(args))
 
 
 if __name__ == '__main__':

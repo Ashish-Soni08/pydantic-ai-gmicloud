@@ -9,7 +9,6 @@ from .router import GMIRouterModel, GMIRouterStreamedResponse
 from .router_types import (
     GMIRouterModelSettings,
     GMIRoutingMetadata,
-    RecommendationId,
     extract_routing_metadata,
 )
 
@@ -26,7 +25,6 @@ __all__ = [
     'GMIRouterModelSettings',
     'GMIRouterStreamedResponse',
     'GMIRoutingMetadata',
-    'RecommendationId',
     '__version__',
     'extract_routing_metadata',
 ]

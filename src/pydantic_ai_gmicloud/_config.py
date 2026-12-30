@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from typing import Literal, TypeAlias
+from collections.abc import Mapping
+from typing import Any, Literal, TypeAlias, cast
 from urllib.parse import urlsplit
 
 from pydantic import SecretStr
@@ -15,16 +16,77 @@ DEFAULT_ROUTER_BASE_URL: str = 'https://console.gmicloud.ai/api/v1/ie/recommenda
 ContextExceededBehavior: TypeAlias = Literal['truncate', 'error']
 GMIRouterMode: TypeAlias = Literal['cost', 'balanced', 'quality']
 
-_VALID_ROUTER_MODES: frozenset[str] = frozenset({'cost', 'balanced', 'quality'})
-_VALID_CONTEXT_BEHAVIORS: frozenset[str] = frozenset({'truncate', 'error'})
 
-
-def _contains_control_chars(value: str) -> bool:
+def contains_control_chars(value: str) -> bool:
+    """Return ``True`` if ``value`` contains ASCII control characters (0x00..0x1F or 0x7F)."""
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+def as_str_mapping(value: object) -> Mapping[str, Any] | None:
+    """Narrow an arbitrary object to ``Mapping[str, Any]`` when it is a ``Mapping``."""
+    if isinstance(value, Mapping):
+        return cast(Mapping[str, Any], value)
+    return None
+
+
+def as_object_list(value: object) -> list[object] | None:
+    """Narrow an arbitrary object to ``list[object]`` when it is a ``list``."""
+    if isinstance(value, list):
+        return cast(list[object], value)
+    return None
+
+
+def as_object_items(value: object) -> tuple[object, ...] | None:
+    """Narrow a ``list`` or ``tuple`` to ``tuple[object, ...]``."""
+    if isinstance(value, (list, tuple)):
+        return tuple(cast(list[object] | tuple[object, ...], value))
+    return None
+
+
+def _non_empty_str(value: object) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    if value is not None:
+        stripped = str(value).strip()
+        return stripped if stripped else None
+    return None
+
+
+def extract_error_message(body: object | None, *, default: str) -> tuple[str, str | None, str | None]:
+    """Extract ``(message, provider_error_code, provider_error_type)`` from an API error body."""
+    body_map = as_str_mapping(body)
+    if body_map is not None:
+        raw_error = body_map.get('error')
+        err_map = as_str_mapping(raw_error)
+        if err_map is not None:
+            msg = _non_empty_str(err_map.get('message')) or _non_empty_str(err_map.get('detail')) or default
+            code = err_map.get('code')
+            err_type = err_map.get('type')
+            return (
+                msg,
+                str(code) if code is not None else None,
+                str(err_type) if err_type is not None else None,
+            )
+        if isinstance(raw_error, str) and raw_error.strip():
+            return raw_error.strip(), None, None
+        for key in ('message', 'detail'):
+            val = body_map.get(key)
+            if isinstance(val, str) and val.strip():
+                code = body_map.get('code')
+                err_type = body_map.get('type')
+                return (
+                    val.strip(),
+                    str(code) if code is not None else None,
+                    str(err_type) if err_type is not None else None,
+                )
+    elif isinstance(body, str) and body.strip():
+        return body.strip()[:500], None, None
+    return default, None, None
+
+
 def resolve_secret(value: str | SecretStr | None, *, env_var: str) -> str | None:
-    """Resolve a secret from an explicit argument or environment variable."""
+    """Resolve a secret or configuration value from an explicit argument or environment variable."""
     if value is not None:
         return value.get_secret_value() if isinstance(value, SecretStr) else value
     env_value = os.getenv(env_var)
@@ -40,20 +102,26 @@ def validate_header_value(value: str, *, field_name: str) -> str:
     """
     if not value or not value.strip():
         raise UserError(f'`{field_name}` must be a non-empty string.')
-    if _contains_control_chars(value):
+    if contains_control_chars(value):
         raise UserError(f'`{field_name}` contains invalid control characters or newlines.')
     return value
 
 
 def validate_http_base_url(url: str, *, field_name: str = 'base_url') -> str:
-    """Validate that a base URL uses http or https with a host and no control chars."""
+    """Validate that a base URL is a clean http(s) origin/path without credentials, query, or fragment."""
     if not url or not url.strip():
         raise UserError(f'`{field_name}` must be a non-empty http(s) URL.')
-    if _contains_control_chars(url):
+    if url != url.strip():
+        raise UserError(f'`{field_name}` must not have leading or trailing whitespace.')
+    if contains_control_chars(url):
         raise UserError(f'`{field_name}` contains invalid control characters.')
     parsed = urlsplit(url)
-    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         raise UserError(f'`{field_name}` must be a valid http:// or https:// URL with a hostname.')
+    if parsed.username is not None or parsed.password is not None:
+        raise UserError(f'`{field_name}` must not contain embedded userinfo credentials.')
+    if parsed.query or parsed.fragment:
+        raise UserError(f'`{field_name}` must not contain a query string or fragment.')
     return url.rstrip('/')
 
 
@@ -73,19 +141,23 @@ def validate_gmi_ignore_eos(value: object) -> bool:
 
 def validate_context_length_behavior(value: object) -> ContextExceededBehavior:
     """Validate GMI Cloud's ``context_length_exceeded_behavior`` parameter."""
-    if not isinstance(value, str) or value not in _VALID_CONTEXT_BEHAVIORS:
-        raise UserError("`gmi_context_length_exceeded_behavior` must be 'truncate' or 'error'.")
-    if value == 'truncate':
-        return 'truncate'
-    return 'error'
+    match value:
+        case 'truncate':
+            return 'truncate'
+        case 'error':
+            return 'error'
+        case _:
+            raise UserError("`gmi_context_length_exceeded_behavior` must be 'truncate' or 'error'.")
 
 
 def validate_router_mode(mode: object) -> GMIRouterMode:
     """Validate GMI Router's routing mode."""
-    if not isinstance(mode, str) or mode not in _VALID_ROUTER_MODES:
-        raise UserError("`mode` must be one of 'cost', 'balanced', or 'quality'.")
-    if mode == 'cost':
-        return 'cost'
-    if mode == 'balanced':
-        return 'balanced'
-    return 'quality'
+    match mode:
+        case 'cost':
+            return 'cost'
+        case 'balanced':
+            return 'balanced'
+        case 'quality':
+            return 'quality'
+        case _:
+            raise UserError("`mode` must be one of 'cost', 'balanced', or 'quality'.")

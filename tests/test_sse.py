@@ -81,6 +81,26 @@ def test_parses_nested_routing_metadata_shape() -> None:
     assert meta_events[0].metadata.recommendation_id == 'rec-nested-9'
 
 
+def test_shape1_routing_metadata_uses_top_level_model_fallback_and_split_crlf() -> None:
+    chunks = [
+        b'event: routing_metadata\r',
+        b'\ndata: {"model":"Qwen/Qwen3.8-27B","task_type":"qa","selected_mode":"cost"}\r',
+        b'\n\r',
+        b'\ndata: [DONE]\r',
+    ]
+    parser = RouterSSEParser()
+    events: list[RouterSSEEvent] = []
+    for chunk in chunks:
+        events.extend(parser.feed(chunk))
+    events.extend(parser.finish())
+
+    assert parser.saw_done is True
+    meta_events = [e for e in events if isinstance(e, RoutingMetadataEvent)]
+    assert len(meta_events) == 1
+    assert meta_events[0].metadata.selected_model == 'Qwen/Qwen3.8-27B'
+    assert meta_events[0].metadata.task_type == 'qa'
+
+
 def test_parses_mid_stream_error_in_event_and_data_shapes() -> None:
     parser1 = RouterSSEParser()
     events1 = parser1.feed(b'event: error\ndata: {"error":{"message":"Upstream overloaded"}}\n\n')

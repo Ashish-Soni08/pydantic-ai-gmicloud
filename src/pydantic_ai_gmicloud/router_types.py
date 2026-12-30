@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, NewType, cast
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 
-from ._config import GMIRouterMode
-
-RecommendationId = NewType('RecommendationId', str)
+from ._config import GMIRouterMode, as_object_items, as_str_mapping
 
 
 class GMIRouterModelSettings(ModelSettings, total=False):
@@ -54,20 +52,19 @@ def parse_routing_metadata(
     raw_task = data.get('task_type')
     task_type = raw_task.strip() if isinstance(raw_task, str) and raw_task.strip() else None
 
-    raw_mode = data.get('selected_mode')
-    selected_mode: GMIRouterMode | None = None
-    if raw_mode == 'cost':
-        selected_mode = 'cost'
-    elif raw_mode == 'balanced':
-        selected_mode = 'balanced'
-    elif raw_mode == 'quality':
-        selected_mode = 'quality'
+    selected_mode: GMIRouterMode | None
+    match data.get('selected_mode'):
+        case 'cost' | 'balanced' | 'quality' as mode_val:
+            selected_mode = mode_val
+        case _:
+            selected_mode = None
 
-    raw_fallbacks = data.get('fallback_models')
-    fallback_models: tuple[str, ...] = ()
-    if isinstance(raw_fallbacks, (list, tuple)):
-        items = cast(list[object] | tuple[object, ...], raw_fallbacks)
-        fallback_models = tuple(item.strip() for item in items if isinstance(item, str) and item.strip())
+    fallback_items = as_object_items(data.get('fallback_models'))
+    fallback_models: tuple[str, ...] = (
+        tuple(item.strip() for item in fallback_items if isinstance(item, str) and item.strip())
+        if fallback_items is not None
+        else ()
+    )
 
     raw_rec_id = data.get('recommendation_id')
     body_rec_id = raw_rec_id.strip() if isinstance(raw_rec_id, str) and raw_rec_id.strip() else None
@@ -106,6 +103,7 @@ def extract_routing_metadata(
     raw = response.provider_details.get('gmi_router')
     if isinstance(raw, GMIRoutingMetadata):
         return raw
-    if isinstance(raw, Mapping):
-        return GMIRoutingMetadata.model_validate(cast(Mapping[str, Any], raw))
+    raw_map = as_str_mapping(raw)
+    if raw_map is not None:
+        return GMIRoutingMetadata.model_validate(raw_map)
     return None
