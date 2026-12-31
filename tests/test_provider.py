@@ -6,6 +6,7 @@ import asyncio
 import http.server
 import json
 import threading
+import traceback
 from collections.abc import Generator
 from contextlib import contextmanager
 
@@ -89,13 +90,23 @@ def test_rejects_openai_client_combined_with_other_params() -> None:
         'bad\nkey',
         'bad\rkey',
         'bad\x00key',
+        'gmi-SUPERSECRET-trailing ',
+        ' gmi-SUPERSECRET-leading',
+        'gmi-SUPERSECRET-nonascii-\u00e9',
     ],
 )
 def test_rejects_invalid_api_key_without_leaking_secret(bad_key: str) -> None:
     with pytest.raises(UserError) as exc_info:
         GMICloudProvider(api_key=bad_key)
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    formatted = ''.join(traceback.format_exception(exc))
     if bad_key.strip():
-        assert bad_key not in str(exc_info.value)
+        secret_core = bad_key.strip()
+        assert bad_key not in str(exc)
+        assert secret_core not in str(exc)
+        assert secret_core not in repr(exc)
+        assert secret_core not in formatted
 
 
 @pytest.mark.parametrize(
@@ -117,9 +128,22 @@ def test_rejects_invalid_base_url(bad_url: str) -> None:
         GMICloudProvider(api_key=TEST_API_KEY, base_url=bad_url)
 
 
-def test_rejects_control_chars_in_organization_id() -> None:
-    with pytest.raises(UserError, match='organization_id'):
-        GMICloudProvider(api_key=TEST_API_KEY, organization_id='org-1\r\nEvil: yes')
+@pytest.mark.parametrize(
+    'bad_org',
+    [
+        'org-1\r\nEvil: yes',
+        'org-SECRET-trailing ',
+        ' org-SECRET-leading',
+        'org-SECRET-\u00e9',
+    ],
+)
+def test_rejects_invalid_organization_id_without_leaking(bad_org: str) -> None:
+    with pytest.raises(UserError, match='organization_id') as exc_info:
+        GMICloudProvider(api_key=TEST_API_KEY, organization_id=bad_org)
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    assert bad_org.strip() not in str(exc)
+    assert bad_org.strip() not in ''.join(traceback.format_exception(exc))
 
 
 def test_default_http_client_disables_redirects_and_rejects_redirecting_client_with_org_id(
@@ -236,6 +260,29 @@ async def test_list_models_maps_http_errors_and_malformed_payloads() -> None:
     ) as http_client:
         provider = GMICloudProvider(api_key=TEST_API_KEY, http_client=http_client)
         with pytest.raises(ModelInvalidResponseError, match='id'):
+            await provider.list_models()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'raw_body',
+    [
+        b'',
+        b'{"data": [',
+        b'\xff\xfe',
+    ],
+)
+async def test_list_models_maps_malformed_or_empty_json_200_to_invalid_response_error(raw_body: bytes) -> None:
+    def handler(_req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            status_code=200,
+            headers={'content-type': 'application/json'},
+            content=raw_body,
+        )
+
+    async with make_mock_client(handler) as http_client:
+        provider = GMICloudProvider(api_key=TEST_API_KEY, http_client=http_client)
+        with pytest.raises(ModelInvalidResponseError, match='invalid JSON'):
             await provider.list_models()
 
 

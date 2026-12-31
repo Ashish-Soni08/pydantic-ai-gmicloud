@@ -6,6 +6,7 @@ import asyncio
 import http.server
 import json
 import threading
+import traceback
 from collections.abc import AsyncIterator, Generator
 from contextlib import contextmanager
 from typing import Any
@@ -40,7 +41,7 @@ from pydantic_ai_gmicloud import (
     GMIRoutingMetadata,
     extract_routing_metadata,
 )
-from pydantic_ai_gmicloud.exceptions import extract_error_message
+from pydantic_ai_gmicloud.exceptions import extract_error_message, map_transport_error
 
 from .conftest import TEST_API_KEY, json_response, make_mock_client, sse_response
 
@@ -104,6 +105,33 @@ def test_router_requires_api_key_and_valid_mode_and_base_url() -> None:
         GMIRouterModel('cost', api_key=TEST_API_KEY, base_url='https://user:pass@console.gmicloud.ai/api')
     with pytest.raises(UserError, match='base_url'):
         GMIRouterModel('cost', api_key=TEST_API_KEY, base_url='https://console.gmicloud.ai/api?x=1')
+
+
+@pytest.mark.parametrize(
+    'bad_key',
+    [
+        'gmi-ROUTERSECRET-trailing ',
+        ' gmi-ROUTERSECRET-leading',
+        'gmi-ROUTERSECRET-nonascii-\u00e9',
+    ],
+)
+def test_router_rejects_malformed_api_key_without_leaking_secret(bad_key: str) -> None:
+    with pytest.raises(UserError) as exc_info:
+        GMIRouterModel('balanced', api_key=bad_key)
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    secret_core = bad_key.strip()
+    assert secret_core not in str(exc)
+    assert secret_core not in repr(exc)
+    assert secret_core not in ''.join(traceback.format_exception(exc))
+
+
+def test_map_transport_error_redacts_bearer_tokens() -> None:
+    secret = 'gmi-SUPERSECRET-999'
+    raw_exc = httpx2.LocalProtocolError(f"Illegal header value b'Bearer {secret} '")
+    mapped = map_transport_error(raw_exc, model_name='gmi-router/balanced')
+    assert secret not in str(mapped)
+    assert '[REDACTED]' in str(mapped)
 
 
 def test_extract_error_message_strips_whitespace_only_messages() -> None:

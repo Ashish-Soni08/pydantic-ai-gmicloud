@@ -39,7 +39,8 @@ NonEmptyStr: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True,
 
 _INSTALL_HINT = (
     'The optional `gmi-sandbox-sdk` package is required for `AgentBoxToolset`. '
-    'Install it with: pip install "pydantic-ai-gmicloud[agentbox]"'
+    'Install it with: pip install "pydantic-ai-gmicloud[agentbox] @ '
+    'git+https://github.com/Ashish-Soni08/pydantic-ai-gmicloud.git"'
 )
 _SYNC_WAIT_CAP_SECONDS = 25
 _WAIT_GRACE_SECONDS = 5.0

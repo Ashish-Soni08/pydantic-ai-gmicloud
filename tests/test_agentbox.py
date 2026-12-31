@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import traceback
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -110,8 +111,31 @@ def _dummy_run_context() -> RunContext[None]:
 
 def test_missing_agentbox_sdk_raises_actionable_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, 'sandbox_sdk', None)
-    with pytest.raises(ImportError, match=r'pip install "pydantic-ai-gmicloud\[agentbox\]"'):
+    with pytest.raises(
+        ImportError,
+        match=r'pip install "pydantic-ai-gmicloud\[agentbox\] @ git\+https://github\.com/Ashish-Soni08/pydantic-ai-gmicloud\.git"',
+    ):
         AgentBoxToolset.from_template('tpl-python', api_key=TEST_API_KEY)
+
+
+@pytest.mark.parametrize(
+    'bad_key',
+    [
+        'sbx-SECRET-trailing ',
+        ' sbx-SECRET-leading',
+        'sbx-SECRET-nonascii-\u00e9',
+    ],
+)
+def test_agentbox_rejects_malformed_api_key_without_leaking_secret(bad_key: str) -> None:
+    pytest.importorskip('sandbox_sdk')
+    with pytest.raises(UserError) as exc_info:
+        AgentBoxToolset.from_template('tpl-python', api_key=bad_key)
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    secret_core = bad_key.strip()
+    assert secret_core not in str(exc)
+    assert secret_core not in repr(exc)
+    assert secret_core not in ''.join(traceback.format_exception(exc))
 
 
 def test_source_models_reject_invalid_ids_and_timeouts_and_copy_env_vars() -> None:

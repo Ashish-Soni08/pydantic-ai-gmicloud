@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import traceback
 from typing import Any
 
 import httpx2
@@ -248,3 +249,26 @@ async def test_invalid_gmi_settings_rejected_before_network(bad_settings: dict[s
             await agent.run('Hi', model_settings=bad_settings)  # type: ignore[arg-type]
 
     assert called is False
+
+
+@pytest.mark.parametrize(
+    'bad_key',
+    [
+        'gmi-MODELSECRET-trailing ',
+        ' gmi-MODELSECRET-leading',
+        'gmi-MODELSECRET-nonascii-\u00e9',
+    ],
+)
+def test_model_rejects_malformed_env_api_key_without_leaking_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_key: str,
+) -> None:
+    monkeypatch.setenv('GMI_API_KEY', bad_key)
+    with pytest.raises(UserError) as exc_info:
+        GMICloudModel('deepseek-ai/DeepSeek-V3.2')
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    secret_core = bad_key.strip()
+    assert secret_core not in str(exc)
+    assert secret_core not in repr(exc)
+    assert secret_core not in ''.join(traceback.format_exception(exc))

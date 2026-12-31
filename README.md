@@ -14,21 +14,19 @@ Standalone **PydanticAI v2** integration for **GMI Cloud**, providing first-clas
 
 ## Installation
 
-```bash
-pip install pydantic-ai-gmicloud
-```
-
-With optional AgentBox sandbox toolset support:
-
-```bash
-pip install "pydantic-ai-gmicloud[agentbox]"
-```
-
-From source:
+Install directly from GitHub:
 
 ```bash
 pip install git+https://github.com/Ashish-Soni08/pydantic-ai-gmicloud.git
 ```
+
+With optional AgentBox sandbox toolset support (`[agentbox]` extra):
+
+```bash
+pip install "pydantic-ai-gmicloud[agentbox] @ git+https://github.com/Ashish-Soni08/pydantic-ai-gmicloud.git"
+```
+
+> **Note:** `pydantic-ai-gmicloud` is not yet published on PyPI; install from GitHub using the commands above, or from a local checkout with `pip install .` (or `pip install ".[agentbox]"`).
 
 ## Quickstart
 

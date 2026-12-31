@@ -17,7 +17,7 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
 )
 
-from ._config import extract_error_message
+from ._config import extract_error_message, redact_credentials
 
 __all__ = [
     'extract_error_message',
@@ -105,14 +105,15 @@ def map_transport_error(
 ) -> ModelAPIError:
     """Map an ``httpx2`` transport or timeout exception to a ``ModelAPIError``."""
     suffix = f' (recommendation_id={recommendation_id})' if recommendation_id else ''
+    detail = redact_credentials(str(exc))
     if isinstance(exc, httpx2.TimeoutException):
         return ModelTimeoutError(
             model_name,
-            f'Request to GMI Cloud timed out: {exc}{suffix}',
+            f'Request to GMI Cloud timed out: {detail}{suffix}',
             in_stream=in_stream,
         )
     return ModelConnectionError(
         model_name,
-        f'Connection error communicating with GMI Cloud: {exc}{suffix}',
+        f'Connection error communicating with GMI Cloud: {detail}{suffix}',
         in_stream=in_stream,
     )

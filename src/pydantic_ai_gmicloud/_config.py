@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from typing import Any, Literal, TypeAlias, cast
 from urllib.parse import urlsplit
@@ -95,8 +96,18 @@ def resolve_secret(value: str | SecretStr | None, *, env_var: str) -> str | None
     return env_value
 
 
+_QUOTED_BEARER_RE = re.compile(r"""(?i)(['"]Bearer[ \t]+)([^'"\r\n]+)(['"])""")
+_BEARER_TOKEN_RE = re.compile(r'(?i)(Bearer[ \t]+)([^\s\'",;)\]}]+)')
+
+
+def redact_credentials(text: str) -> str:
+    """Redact ``Bearer`` credential tokens from error text as defense-in-depth."""
+    redacted = _QUOTED_BEARER_RE.sub(r'\1[REDACTED]\3', text)
+    return _BEARER_TOKEN_RE.sub(r'\1[REDACTED]', redacted)
+
+
 def validate_header_value(value: str, *, field_name: str) -> str:
-    """Validate that a header value is non-empty and free of control characters.
+    """Validate that a header value is non-empty printable ASCII without edge whitespace.
 
     Never includes the raw value in error messages so credentials cannot leak.
     """
@@ -104,6 +115,10 @@ def validate_header_value(value: str, *, field_name: str) -> str:
         raise UserError(f'`{field_name}` must be a non-empty string.')
     if contains_control_chars(value):
         raise UserError(f'`{field_name}` contains invalid control characters or newlines.')
+    if value != value.strip():
+        raise UserError(f'`{field_name}` must not have leading or trailing whitespace.')
+    if not value.isascii():
+        raise UserError(f'`{field_name}` must contain only printable ASCII characters.')
     return value
 
 

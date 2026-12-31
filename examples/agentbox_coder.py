@@ -1,7 +1,7 @@
 """Example: PydanticAI Agent with isolated GMI Cloud AgentBox sandbox execution.
 
-Requires ``pip install "pydantic-ai-gmicloud[agentbox]"`` plus ``GMI_API_KEY``,
-``GMI_SANDBOX_API_KEY``, and ``GMI_SANDBOX_TEMPLATE_ID`` in the environment.
+Requires the ``[agentbox]`` extra (see ``README.md`` for the Git install command)
+plus ``GMI_API_KEY``, ``GMI_SANDBOX_API_KEY``, and ``GMI_SANDBOX_TEMPLATE_ID``.
 """
 
 from __future__ import annotations

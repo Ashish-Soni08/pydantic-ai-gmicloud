@@ -21,6 +21,7 @@ from ._config import (
     DEFAULT_INFERENCE_BASE_URL,
     as_object_list,
     as_str_mapping,
+    redact_credentials,
     resolve_secret,
     validate_header_value,
     validate_http_base_url,
@@ -191,12 +192,17 @@ class GMICloudProvider(Provider[AsyncOpenAI]):
         except APITimeoutError as exc:
             raise ModelTimeoutError(
                 'gmicloud/models',
-                f'Timed out listing models from GMI Cloud: {exc}',
+                f'Timed out listing models from GMI Cloud: {redact_credentials(str(exc))}',
             ) from exc
         except APIConnectionError as exc:
             raise ModelConnectionError(
                 'gmicloud/models',
-                f'Connection error listing models from GMI Cloud: {exc}',
+                f'Connection error listing models from GMI Cloud: {redact_credentials(str(exc))}',
+            ) from exc
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ModelInvalidResponseError(
+                'gmicloud/models',
+                f'GMI Cloud `/v1/models` returned invalid JSON: {exc}',
             ) from exc
 
         return _parse_model_list_payload(payload)
