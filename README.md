@@ -208,6 +208,14 @@ export GMI_SANDBOX_TEMPLATE_ID="your-template-id"
 python scripts/verify_live.py --confirm-live --include-agentbox
 ```
 
+## Releasing
+
+Releases are automated via `.github/workflows/release.yml` using PyPI OIDC Trusted Publishing:
+
+1. Update the version in `pyproject.toml` and `src/pydantic_ai_gmicloud/__init__.py`.
+2. Add a matching release section to [CHANGELOG.md](CHANGELOG.md) and commit to `main`.
+3. Push a matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`) to run checks, publish to PyPI, and create a GitHub Release.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

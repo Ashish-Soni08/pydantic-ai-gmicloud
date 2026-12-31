@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify only (skip PyPI publish)"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build and verify package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package with dev and agentbox dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,agentbox]"
+
+      - name: Verify package version consistency and tag alignment
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          import pydantic_ai_gmicloud
+
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project_version = data["project"]["version"]
+          package_version = pydantic_ai_gmicloud.__version__
+
+          if project_version != package_version:
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml has {project_version!r}, "
+                  f"pydantic_ai_gmicloud.__version__ has {package_version!r}"
+              )
+
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              tag = os.environ["GITHUB_REF_NAME"]
+              expected_tag = f"v{project_version}"
+              if tag != expected_tag:
+                  raise SystemExit(
+                      f"Tag mismatch: pushed tag {tag!r} does not match expected {expected_tag!r}"
+                  )
+
+          print(f"Verified package version {project_version}")
+          PY
+
+      - name: Lint and format check (ruff)
+        run: |
+          ruff check src tests examples scripts
+          ruff format --check src tests examples scripts
+
+      - name: Type check (pyright strict)
+        run: pyright
+
+      - name: Type check (mypy strict)
+        run: mypy
+
+      - name: Run offline test suite
+        run: pytest -v
+
+      - name: Build sdist and wheel
+        run: |
+          rm -rf dist
+          python -m build
+
+      - name: Validate distributions with twine
+        run: twine check --strict dist/*
+
+      - name: Smoke-test built wheel without [agentbox]
+        run: |
+          python -m venv /tmp/release-smoke-venv
+          /tmp/release-smoke-venv/bin/pip install --upgrade pip
+          /tmp/release-smoke-venv/bin/pip install dist/*.whl pytest pytest-asyncio anyio
+          /tmp/release-smoke-venv/bin/python -c "import pydantic_ai_gmicloud as m; assert m.__version__; assert hasattr(m, 'GMICloudProvider'); assert hasattr(m, 'GMICloudModel'); assert hasattr(m, 'GMIRouterModel'); assert hasattr(m, 'extract_routing_metadata')"
+          /tmp/release-smoke-venv/bin/pytest -v
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build-and-verify
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pydantic-ai-gmicloud
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish distributions to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-pypi
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create GitHub Release with attached distributions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/* \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            --verify-tag
