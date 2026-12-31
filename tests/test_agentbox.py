@@ -113,7 +113,7 @@ def test_missing_agentbox_sdk_raises_actionable_import_error(monkeypatch: pytest
     monkeypatch.setitem(sys.modules, 'sandbox_sdk', None)
     with pytest.raises(
         ImportError,
-        match=r'pip install "pydantic-ai-gmicloud\[agentbox\] @ git\+https://github\.com/Ashish-Soni08/pydantic-ai-gmicloud\.git"',
+        match=r'pip install "pydantic-ai-gmicloud\[agentbox\]"',
     ):
         AgentBoxToolset.from_template('tpl-python', api_key=TEST_API_KEY)
 

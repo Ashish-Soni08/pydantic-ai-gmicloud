@@ -1,5 +1,7 @@
 # pydantic-ai-gmicloud
 
+[![PyPI](https://img.shields.io/pypi/v/pydantic-ai-gmicloud.svg)](https://pypi.org/project/pydantic-ai-gmicloud/)
+
 Standalone **PydanticAI v2** integration for **GMI Cloud**, providing first-class support for:
 
 1. **GMI Cloud Inference Engine** (`GMICloudProvider`, `GMICloudModel`, `GMICloudModelSettings`) — OpenAI-compatible chat completions at `https://api.gmi-serving.com/v1` with streaming, tool calling, structured outputs, `GMI_API_KEY` auto-discovery, optional multi-organization `X-Organization-ID` headers, typed GMI inference parameters (`gmi_top_k`, `gmi_ignore_eos`, `gmi_context_length_exceeded_behavior`), and typed live model catalog discovery (`GET /v1/models`).
@@ -14,19 +16,29 @@ Standalone **PydanticAI v2** integration for **GMI Cloud**, providing first-clas
 
 ## Installation
 
-Install directly from GitHub:
+Install from [PyPI](https://pypi.org/project/pydantic-ai-gmicloud/):
 
 ```bash
-pip install git+https://github.com/Ashish-Soni08/pydantic-ai-gmicloud.git
+pip install pydantic-ai-gmicloud
 ```
 
 With optional AgentBox sandbox toolset support (`[agentbox]` extra):
 
 ```bash
+pip install "pydantic-ai-gmicloud[agentbox]"
+```
+
+### Install from source
+
+To install the latest development version directly from GitHub:
+
+```bash
+pip install git+https://github.com/Ashish-Soni08/pydantic-ai-gmicloud.git
+# Or with AgentBox support:
 pip install "pydantic-ai-gmicloud[agentbox] @ git+https://github.com/Ashish-Soni08/pydantic-ai-gmicloud.git"
 ```
 
-> **Note:** `pydantic-ai-gmicloud` is not yet published on PyPI; install from GitHub using the commands above, or from a local checkout with `pip install .` (or `pip install ".[agentbox]"`).
+Or from a local checkout with `pip install .` (or `pip install ".[agentbox]"`).
 
 ## Quickstart
 
